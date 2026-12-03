@@ -5,16 +5,20 @@
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import hashlib
 import http.client
 import io
 import json
 import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+import uuid
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -29,6 +33,7 @@ from autofa.session.managed_launch import preparation_event
 
 _JSON_CHUNK_BYTES = 64 * 1024
 _RAW_SLICE_BYTES = RAW_SLICE_BYTES
+DEFAULT_RAW_SLICE_WORKERS = 8
 _REQUEST_FIELDS = {
     "messages": True, "input": True, "tools": True, "instructions": True, "system": True,
 }
@@ -80,6 +85,23 @@ def _download_diagnostic(exc: BaseException) -> dict[str, Any]:
                               }))}
 
 
+def _write_checksum(path: Path, digest: str) -> None:
+    """Atomically persist a hex checksum so concurrent readers never observe partial writes."""
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.partial")
+    try:
+        temp.write_text(digest, encoding="ascii")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _parse_jsonl_reference(reference: str) -> tuple[str, int] | None:
+    name, _, offset = reference.rpartition(":")
+    if not name.endswith(".jsonl") or not offset.isdigit():
+        return None
+    return name, int(offset)
+
+
 def _source_file(
     api: DataApiClient, run_id: str, name: str, root: Path, *,
     progress: Callable[[int, int], None] | None = None,
@@ -110,7 +132,7 @@ def _source_file(
                 if activity:
                     activity("Preparing rollout traces…")
                 return dest
-    temp = dest.with_suffix(".partial")
+    temp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.partial")
     last_diagnostic: dict[str, Any] = {}
 
     def download() -> str:
@@ -161,7 +183,7 @@ def _source_file(
             redact_errors=True,
         )
         temp.replace(dest)
-        checksum.write_text(checksum_value, encoding="ascii")
+        _write_checksum(checksum, checksum_value)
         preparation_event("preparing_rollout_traces")
         if activity:
             activity("Preparing rollout traces…")
@@ -202,7 +224,7 @@ def _source_record(
                     preparation_event("source_cache_verified")
                     return dest
 
-        temp = dest.with_suffix(".partial")
+        temp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.partial")
         digest = hashlib.sha256()
         written = 0
         endpoint = f"/v1/runs/{urllib.parse.quote(run_id, safe='')}/raw/slice"
@@ -249,7 +271,7 @@ def _source_record(
                 progress(written, written)
             checksum_value = digest.hexdigest()
             temp.replace(dest)
-            checksum.write_text(checksum_value, encoding="ascii")
+            _write_checksum(checksum, checksum_value)
             preparation_event("preparing_rollout_traces")
             if activity:
                 activity("Preparing rollout traces…")
@@ -286,6 +308,104 @@ def cache_raw_source_file(
     )
 
 
+def _raw_fetch_error(exc: DataApiError, *, run_id: str, reference: str) -> DataApiError:
+    wrapped = DataApiError(f"{exc} (run={run_id}, source={reference})", status=exc.status)
+    if hasattr(exc, "diagnostic"):
+        wrapped.diagnostic = exc.diagnostic
+    return wrapped
+
+
+def prefetch_source_records(
+    references: Iterable[str],
+    *,
+    api: DataApiClient,
+    run_id: str,
+    root: Path,
+    source_files: dict[str, Path],
+    max_workers: int = DEFAULT_RAW_SLICE_WORKERS,
+    progress: Callable[[int, int], None] | None = None,
+    activity: Callable[[str], None] | None = None,
+) -> None:
+    """Concurrently fetch and cache uncached raw JSONL records for a batch of rollouts."""
+    pending: list[tuple[str, str, int]] = []
+    seen: set[str] = set()
+    for reference in references:
+        if not reference or reference in seen or reference in source_files:
+            continue
+        parsed = _parse_jsonl_reference(reference)
+        if parsed is None:
+            continue
+        name, offset = parsed
+        if name in source_files:
+            continue
+        seen.add(reference)
+        pending.append((reference, name, offset))
+    if not pending:
+        return
+    workers = max(1, max_workers)
+    if len(pending) == 1 or workers == 1:
+        for reference, name, offset in pending:
+            try:
+                source_files[reference] = _source_record(
+                    api, run_id, name, offset, root, progress=progress, activity=activity,
+                )
+            except DataApiError as exc:
+                raise _raw_fetch_error(exc, run_id=run_id, reference=reference) from exc
+        return
+    if activity:
+        activity(f"Fetching {len(pending)} selected raw records…")
+    progress_lock = threading.Lock()
+    bytes_by_ref: dict[str, int] = {}
+
+    def report_bytes(ref: str, done: int) -> None:
+        if progress is None or done <= 0:
+            return
+        with progress_lock:
+            if done <= bytes_by_ref.get(ref, 0):
+                return
+            bytes_by_ref[ref] = done
+            total_done = sum(bytes_by_ref.values())
+            progress(total_done, total_done)
+
+    def make_slice_progress(ref: str) -> Callable[[int, int], None] | None:
+        if progress is None:
+            return None
+        return lambda done, _total: report_bytes(ref, done)
+
+    pool_size = min(workers, len(pending))
+    pool = ThreadPoolExecutor(max_workers=pool_size)
+    completed = False
+    try:
+        futures = {
+            pool.submit(
+                contextvars.copy_context().run,
+                _source_record,
+                api,
+                run_id,
+                name,
+                offset,
+                root,
+                progress=make_slice_progress(reference),
+                activity=None,
+            ): reference
+            for reference, name, offset in pending
+        }
+        for future in as_completed(futures):
+            reference = futures[future]
+            try:
+                path = future.result()
+            except DataApiError as exc:
+                raise _raw_fetch_error(exc, run_id=run_id, reference=reference) from exc
+            source_files[reference] = path
+            if progress is not None:
+                report_bytes(reference, path.stat().st_size)
+        completed = True
+    finally:
+        pool.shutdown(wait=completed, cancel_futures=not completed)
+    if activity:
+        activity("Preparing rollout traces…")
+
+
 def _source_record_path(
     api: DataApiClient, run_id: str, name: str, offset: int, root: Path,
     files: dict[str, Path],
@@ -298,9 +418,12 @@ def _source_record_path(
         return files[reference], 0
     if name in files:
         return files[name], offset
-    files[reference] = _source_record(
-        api, run_id, name, offset, root, progress=progress, activity=activity,
-    )
+    try:
+        files[reference] = _source_record(
+            api, run_id, name, offset, root, progress=progress, activity=activity,
+        )
+    except DataApiError as exc:
+        raise _raw_fetch_error(exc, run_id=run_id, reference=reference) from exc
     return files[reference], 0
 
 
